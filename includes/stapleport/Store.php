@@ -59,15 +59,20 @@ final class Store
 
     public static function load(int $id): array
     {
-        global $db;
         $customer = (int)($_SESSION['customer_id'] ?? 0);
         if (!$customer || !zen_is_logged_in() || zen_in_guest_checkout()) {
             throw new RuntimeException();
         }
+        return self::record($id, $customer, false);
+    }
+
+    private static function record(int $id, int $customer, bool $worker): array
+    {
+        global $db;
         $row = $db->ExecuteNoCache('SELECT s.*, o.orders_status, ROUND(o.order_total*o.currency_value,2) AS total FROM '.
             self::TABLE.' s JOIN '.TABLE_ORDERS.' o ON '.self::match($id,$customer))->fields;
         if (!$row || !Collect::valid_treasury($row['treasury']) || !in_array($row['network'], ['Test', 'Live'], true)
-            || (($GLOBALS['request_type'] ?? '') !== 'SSL'
+            || (!$worker && ($GLOBALS['request_type'] ?? '') !== 'SSL'
                 && ($row['network'] !== 'Test' || !str_starts_with(HTTP_SERVER,'http://127.0.0.1:')))
             || !preg_match('/^[a-f0-9]{32}$/D', $row['channel'])
             || !in_array($row['state'], ['pending','confirming','expired','review',$row['network']==='Test'?'simulated':'paid'], true)
@@ -112,6 +117,16 @@ final class Store
                 $db->ExecuteNoCache("SELECT RELEASE_LOCK('$lock')");
             }
         }
+        return self::verify($row, false);
+    }
+
+    private static function verify(array $row, bool $worker): array
+    {
+        global $db;
+        $id = (int)$row['orders_id'];
+        $table = self::TABLE;
+        $test = $row['network'] === 'Test';
+        $collect = new Collect($test);
         $data = json_decode($row['payload'], true, 32, JSON_THROW_ON_ERROR);
         $i = $data['invoice'];
         if ($i['id'] !== $row['ref'] || $i['channel'] !== $row['channel'] || $i['chain'] !== $collect->chain
@@ -137,7 +152,10 @@ final class Store
                     'date_added'=>'now()', 'customer_notified'=>0,
                     'comments'=>($advance?'BSC USDT verified. ':'TEST USDSP verified. Do not fulfill. ').$i['id']]);
             }
-            $row = self::load($id);
+            $row = $worker ? self::record($id, (int)$row['customers_id'], true) : self::load($id);
+        }
+        if ($worker) {
+            return ['state'=>$row['state']];
         }
         if ($row['state'] === 'pending' && !self::active($row)) {
             $row['state'] = 'unavailable';
@@ -148,5 +166,58 @@ final class Store
                 'token'=>$test?'0x0000000000000000000000000000000000000000':'0x55d398326f99059fF775485246999027B3197955'],
             'state'=>$row['state'] === 'simulated'?'test_paid':$row['state'], 'rate'=>$data['quote']['label'],
         ];
+    }
+
+    public static function scan(int $limit = 20, int $budget = 45): array
+    {
+        global $db;
+        if (PHP_SAPI !== 'cli' || $limit < 2 || $limit > 100 || $budget < 1 || $budget > 300) {
+            throw new RuntimeException();
+        }
+        $table = self::TABLE;
+        $lock = 'sp_scan_'.substr(hash('sha256', DB_DATABASE.'.'.$table), 0, 40);
+        if (!(int)$db->ExecuteNoCache("SELECT GET_LOCK('$lock', 0) AS acquired")->fields['acquired']) {
+            throw new RuntimeException();
+        }
+        try {
+            $until = hrtime(true) + $budget * 1000000000;
+            $report = ['checked'=>0, 'retry'=>[], 'review'=>[], 'remaining'=>false];
+            $due = "state IN ('pending','confirming') AND payload IS NOT NULL AND checked <= UNIX_TIMESTAMP()-30";
+            $expiry = "CASE WHEN JSON_VALID(payload) THEN CAST(JSON_UNQUOTE(JSON_EXTRACT(payload,'$.invoice.expires')) AS UNSIGNED) ELSE 0 END";
+            $queues = [[],[]];
+            foreach (['BETWEEN UNIX_TIMESTAMP() AND UNIX_TIMESTAMP()+180', 'NOT BETWEEN UNIX_TIMESTAMP() AND UNIX_TIMESTAMP()+180'] as $index=>$condition) {
+                $result = $db->ExecuteNoCache("SELECT orders_id,customers_id FROM $table WHERE $due
+                    AND COALESCE($expiry,0) $condition ORDER BY checked, $expiry, orders_id LIMIT ".($limit+1));
+                while (!$result->EOF) {
+                    $queues[$index][] = $result->fields;
+                    $result->MoveNext();
+                }
+            }
+            for ($i=0; $queues[0] || $queues[1]; $i++) {
+                if ($i >= $limit || hrtime(true) >= $until) {
+                    $report['remaining'] = true;
+                    break;
+                }
+                $row = array_shift($queues[$i%2]) ?? array_shift($queues[1-$i%2]);
+                $id = (int)$row['orders_id'];
+                $db->Execute("UPDATE $table SET checked=UNIX_TIMESTAMP() WHERE orders_id=$id AND $due");
+                if (!$db->affectedRows()) {
+                    continue;
+                }
+                try {
+                    $order = self::record($id, (int)$row['customers_id'], true);
+                    $state = self::verify($order, true)['state'];
+                    $report['checked']++;
+                    if ($state === 'review') {
+                        $report['review'][] = $id;
+                    }
+                } catch (\Throwable) {
+                    $report['retry'][] = $id;
+                }
+            }
+            return $report;
+        } finally {
+            $db->ExecuteNoCache("SELECT RELEASE_LOCK('$lock')");
+        }
     }
 }

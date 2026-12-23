@@ -21,8 +21,8 @@ function remaining() {
   if (!a) return
   const s=Math.max(0,Math.ceil((a.expiresAt-Date.now())/1000))
   put('time',['pending','confirming','unavailable'].includes(state) ? [Math.floor(s/60),s%60].map(v=>String(v).padStart(2,'0')).join(':') : '')
-  if (state==='pending' && (!s || Date.now()-refreshed>=10000)) {
-    state=s?'unavailable':'expired'
+  if (state==='pending' && (s<=15 || Date.now()-refreshed>=10000)) {
+    state='unavailable'
     draw()
   }
 }
@@ -57,7 +57,7 @@ function draw() {
   put('connect',account?account.slice(0,6)+'…'+account.slice(-4):t('Connect wallet','连接钱包'))
   show('send',Boolean(account))
   put('send',t('Switch & pay','切换网络并付款'))
-  show('faucet',test && !!a?.address && state==='pending' && !submitted)
+  show('faucet',test && active)
   put('faucetLabel',t('Get free coins for a wallet','输入钱包地址领取测试币'))
   put('claim',t('Request test USDSP','领取测试 USDSP'))
   put('funded',t('Faucet transaction ↗','查看领币交易 ↗'))
@@ -67,6 +67,7 @@ function draw() {
   put('receipt',t('View transaction ↗','查看交易 ↗'))
   put('back',t('Return to shop','返回商户'))
   put('warning',t('Stop if your wallet shows a security warning. Never share a recovery phrase.','如钱包出现安全警告，请停止操作。不要提供助记词。'))
+  if (!navigator.locks) put('warning',$('warning').textContent+' '+t('Use only one checkout tab.','仅保留一个付款页面。'))
   const done=['paid','test_paid','review','expired'].includes(state)
   const paid=['paid','test_paid'].includes(state)
   show('done',done)
@@ -120,28 +121,48 @@ async function preflight() {
   state=await check()
   assert(ticket===generation && !document.hidden && state==='pending' && Date.now()+15000<a.expiresAt && !localStorage.getItem(lock()))
 }
-async function protect() {
-  const reserve=async()=>{
-    await preflight()
+async function submit(name) {
+  const ticket=generation
+  const reserve=()=>{
+    assert(ticket===generation && !document.hidden && !submitted && state==='pending')
+    assert(Date.now()-refreshed<10000 && Date.now()+15000<a.expiresAt && !localStorage.getItem(lock()))
     localStorage.setItem(lock(),'waiting')
     submitted=reserved=true
-    draw()
   }
-  if (navigator.locks) await navigator.locks.request(lock(),reserve)
-  else await reserve()
+  const start=async()=>{
+    assert(!localStorage.getItem(lock()))
+    const tx=name==='auto'
+      ?await automatic(a,async()=>{await preflight();reserve()})
+      :await send(a,window.ethereum,account,preflight,reserve)
+    localStorage.setItem(lock(),tx)
+    link('receipt',tx)
+  }
+  if (navigator.locks) {
+    await navigator.locks.request(lock(),{ifAvailable:true},held=>{assert(held);return start()})
+  } else await start()
 }
 function action(id,fn) {
   $(id).onclick=async()=>{
     if (busy || document.hidden || !a?.address || state!=='pending' || submitted) return
+    if (Date.now()+15000>=a.expiresAt && ['send','auto','copy'].includes(id)) {
+      state='unavailable'
+      draw()
+      return
+    }
     reserved=false
     busy=true
     issue=t('Working…','处理中…')
     draw()
     try { await fn(); issue='' }
     catch(e) {
-      if (e.code===4001 && id==='send' && reserved && localStorage.getItem(lock())==='waiting') {
+      if (e?.code===4001 && id==='send' && reserved && !e.hash && !e.transactionHash
+          && !e.data?.hash && !e.data?.transactionHash && localStorage.getItem(lock())==='waiting') {
         localStorage.removeItem(lock())
         submitted=false
+      }
+      if (['send','auto'].includes(id) && !submitted && ['pending','unavailable'].includes(state)) {
+        state='unavailable'
+        try { state=await check() } catch {}
       }
       issue=submitted?t('Check the transaction before retrying.','请先核对交易，勿重复支付。'):
         id==='connect'?t('Open in an EVM wallet browser and approve connection.','请使用支持 EVM 的钱包浏览器并授权连接。'):
@@ -162,11 +183,7 @@ action('copy',async()=>{
   setTimeout(()=>put('copy',t('Copied','已复制')),0)
   setTimeout(draw,1800)
 })
-for (const name of ['auto','send']) action(name,async()=>{
-  const tx=await (name==='auto'?automatic(a,protect):send(a,window.ethereum,account,protect))
-  localStorage.setItem(lock(),tx)
-  link('receipt',tx)
-})
+for (const name of ['auto','send']) action(name,()=>submit(name))
 async function init(){
   const invalidate=()=>{
     generation++

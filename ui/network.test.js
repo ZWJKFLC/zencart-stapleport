@@ -29,7 +29,7 @@ function provider(){
 }
 test('add missing SP network, switch and send exact native value',async()=>{
   const w=provider()
-  assert.equal(await send(sp,w,from,()=>w.protected=true),hash)
+  assert.equal(await send(sp,w,from,()=>{},()=>w.protected=true),hash)
   assert.equal(w.chain,'0x133a4')
   assert.deepEqual(w.metadata,{chainId:'0x133a4',chainName:'Stapleport Testnet',
     nativeCurrency:{name:'Stapleport USD',symbol:'USDSP',decimals:18},
@@ -38,13 +38,14 @@ test('add missing SP network, switch and send exact native value',async()=>{
 })
 test('refuse a chain change during checkout',async()=>{
   const w=provider()
-  await assert.rejects(send(sp,w,from,()=>{w.protected=true;w.chain='0x38'}),/Verification failed/)
+  await assert.rejects(send(sp,w,from,()=>{w.chain='0x38'},()=>w.protected=true),/Verification failed/)
   assert.equal(w.tx,undefined)
+  assert.equal(w.protected,false)
 })
 test('BSC uses a fixed token transfer with no native value',async()=>{
   const w=provider()
   w.chain='0x1'
-  await send(bsc,w,from,()=>w.protected=true)
+  await send(bsc,w,from,()=>{},()=>w.protected=true)
   assert.deepEqual(w.metadata,{chainId:'0x38',chainName:'BNB Smart Chain Mainnet',
     nativeCurrency:{name:'BNB Chain Native Token',symbol:'BNB',decimals:18},
     rpcUrls:['https://bsc-dataseed1.bnbchain.org'],blockExplorerUrls:['https://bscscan.com']})
@@ -60,13 +61,20 @@ test('no transfer when the server rejects a stale checkout',async()=>{
   const w=provider()
   await assert.rejects(send(bsc,w,from,()=>{throw Error('No longer payable')}),/No longer payable/)
   assert.equal(w.tx,undefined)
+  assert.equal(w.protected,false)
 })
 test('no transfer when account changes during verification',async()=>{
   const w=provider()
   await assert.rejects(send(bsc,w,from,()=>{
-    w.protected=true
     const call=w.request.bind(w)
     w.request=async args=>args.method==='eth_accounts'?[sp.address]:call(args)
-  }),/Verification failed/)
+  },()=>w.protected=true),/Verification failed/)
+  assert.equal(w.tx,undefined)
+  assert.equal(w.protected,false)
+})
+
+test('a lost submission race does not reach the wallet',async()=>{
+  const w=provider()
+  await assert.rejects(send(bsc,w,from,()=>{},()=>{throw Error('Reserved in another tab')}),/Reserved/)
   assert.equal(w.tx,undefined)
 })

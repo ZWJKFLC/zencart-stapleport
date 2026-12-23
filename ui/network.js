@@ -67,7 +67,7 @@ export async function automatic(a, protect) {
   assert(sent === tx.hash)
   return sent
 }
-export async function send(a, wallet, from, protect) {
+export async function send(a, wallet, from, protect, reserve) {
   validate(a)
   const chainId = toQuantity(a.chainId)
   const test = isTest(a)
@@ -90,6 +90,7 @@ export async function send(a, wallet, from, protect) {
   await protect()
   assert(getAddress((await call('eth_accounts'))[0]) === from)
   assert(await call('eth_chainId') === chainId)
+  reserve()
   const hash = await call('eth_sendTransaction',[tx])
   assert(validHash(hash))
   return hash

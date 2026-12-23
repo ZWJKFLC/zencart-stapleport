@@ -8,6 +8,7 @@ use PDO;
 require __DIR__.'/fixture.php';
 require __DIR__.'/../includes/stapleport/Store.php';
 
+define('DB_DATABASE', 'sp_test');
 define('DB_PREFIX', 'qa_'.bin2hex(random_bytes(8)).'_');
 define('TABLE_ORDERS', DB_PREFIX.'orders');
 define('TABLE_ORDERS_STATUS_HISTORY', DB_PREFIX.'history');
@@ -41,7 +42,18 @@ final class TestDb
     public function __construct(public PDO $pdo) {}
     public function Execute($sql): void { $this->affected = $this->pdo->exec($sql); }
     public function affectedRows(): int { return $this->affected; }
-    public function ExecuteNoCache($sql): object { return (object) ['fields'=>$this->pdo->query($sql)->fetch(PDO::FETCH_ASSOC)]; }
+    public function ExecuteNoCache($sql): object
+    {
+        return new class($this->pdo->query($sql)) {
+            public bool $EOF;
+            public $fields;
+            public function __construct(private \PDOStatement $query) { $this->MoveNext(); }
+            public function MoveNext(): void {
+                $this->fields = $this->query->fetch(PDO::FETCH_ASSOC);
+                $this->EOF = !$this->fields;
+            }
+        };
+    }
 }
 
 $socket = getenv('SP_TEST_SOCKET');
@@ -102,6 +114,56 @@ try {
     expectState($read(), 'paid');
     expectState(Store::view($stale), 'paid');
     verify(count($db->history) === $before+1 && (int) Store::load($id)['orders_status'] === 2, 'duplicate live processing');
+    $db->Execute("UPDATE $table SET checked=UNIX_TIMESTAMP()");
+    $issue = static function (int $number, int $delay) use ($db, $host): array {
+        prepareOrder(true, $number);
+        $GLOBALS['order']['expires_at']['ms'] = (time()+$delay)*1000;
+        $db->Execute("INSERT INTO $host VALUES ($number,42,'USD',1.00,1.00,NOW(),'stapleport',1,NULL)");
+        Store::bind($number);
+        expectState(Store::view(Store::load($number)), 'pending');
+        return $GLOBALS['order'];
+    };
+    $normal = $issue(21, 360);
+    $urgent = $issue(22, 120);
+    $later = $issue(23, 150);
+    $db->Execute("INSERT INTO $host VALUES (24,42,'USD',1.00,1.00,NOW(),'stapleport',1,NULL)");
+    Store::bind(24);
+    $db->Execute("UPDATE $table SET checked=0 WHERE orders_id IN (21,22,23,24)");
+    unset($_SESSION['customer_id'], $GLOBALS['request_type']);
+    $order = $urgent;
+    $height = '0x2';
+    $rpc = DUE;
+    $order['live_received'] = (string)DUE;
+    $before = count($db->history);
+    $report = Store::scan(2);
+    verify($report['checked']===1 && $report['retry']===[21] && $report['remaining'], 'expiry priority and ordinary slot');
+    verify(count($db->history)===$before+1 && $db->history[$before]['orders_id']===22, 'test payment without a session');
+    verify((int)$db->ExecuteNoCache("SELECT orders_status FROM $host WHERE orders_id=22")->fields['orders_status']===1, 'worker fulfilled a test order');
+    $order = $later;
+    $failure = 'rpc';
+    verify(Store::scan()['retry']===[23], 'background RPC failure');
+    verify(Store::scan()['retry']===[], 'retry cooldown and unissued order');
+    $failure = '';
+    $db->Execute("UPDATE $table SET checked=0 WHERE orders_id=23");
+    $order['live_received'] = (string)DUE;
+    verify(Store::scan()['checked']===1 && count($db->history)===$before+2, 'scanner recovery after retry');
+    $db->Execute("UPDATE $host SET payment_module_code='other' WHERE orders_id=21");
+    $db->Execute("UPDATE $table SET checked=0 WHERE orders_id=21");
+    verify(Store::scan()['retry']===[21] && count($db->history)===$before+2, 'native method isolation');
+    $_SESSION['customer_id'] = 42;
+    $GLOBALS['request_type'] = 'SSL';
+    prepareOrder(false, 25);
+    $db->Execute("INSERT INTO $host VALUES (25,42,'USD',1.00,1.00,NOW(),'stapleport',1,NULL)");
+    Store::bind(25);
+    $db->Execute("UPDATE $table SET network='Live' WHERE orders_id=25");
+    $invoice = (new Collect(false))->create(TREASURY, Store::load(25)['channel'], '1.00');
+    zen_db_perform($table, ['payload'=>json_encode(compact('quote','invoice')), 'ref'=>$invoice['id']], 'UPDATE', 'orders_id=25');
+    unset($_SESSION['customer_id'], $GLOBALS['request_type']);
+    $height = '0x2';
+    $rpc = DUE;
+    $order['live_received'] = (string)DUE;
+    verify(Store::scan()['checked']===1 && Store::scan()['checked']===0, 'scan idempotency');
+    verify(count($db->history)===$before+3 && (int)$db->ExecuteNoCache("SELECT orders_status FROM $host WHERE orders_id=25")->fields['orders_status']===2, 'live order without a session');
     echo "MariaDB checkout tests passed\n";
 } finally {
     $db->Execute("DROP TABLE $table");
