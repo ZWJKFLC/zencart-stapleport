@@ -14,6 +14,7 @@ final class Store
     public static function configured(): bool
     {
         return defined('MODULE_PAYMENT_STAPLEPORT_MODE')
+            && defined('MODULE_PAYMENT_STAPLEPORT_STATUS') && defined('MODULE_PAYMENT_STAPLEPORT_TREASURY')
             && in_array(MODULE_PAYMENT_STAPLEPORT_MODE, ['Test','Live'], true)
             && MODULE_PAYMENT_STAPLEPORT_STATUS === 'True'
             && Collect::valid_treasury(MODULE_PAYMENT_STAPLEPORT_TREASURY)
@@ -60,18 +61,26 @@ final class Store
     {
         global $db;
         $customer = (int)($_SESSION['customer_id'] ?? 0);
-        if (!$customer || !zen_is_logged_in() || zen_in_guest_checkout() || !self::configured() || (MODULE_PAYMENT_STAPLEPORT_MODE === 'Live' && ($GLOBALS['request_type'] ?? '') !== 'SSL')) {
+        if (!$customer || !zen_is_logged_in() || zen_in_guest_checkout()) {
             throw new RuntimeException();
         }
         $row = $db->ExecuteNoCache('SELECT s.*, o.orders_status, ROUND(o.order_total*o.currency_value,2) AS total FROM '.
             self::TABLE.' s JOIN '.TABLE_ORDERS.' o ON '.self::match($id,$customer))->fields;
-        if (!$row || $row['treasury'] !== MODULE_PAYMENT_STAPLEPORT_TREASURY || $row['network'] !== MODULE_PAYMENT_STAPLEPORT_MODE
+        if (!$row || !Collect::valid_treasury($row['treasury']) || !in_array($row['network'], ['Test', 'Live'], true)
+            || (($GLOBALS['request_type'] ?? '') !== 'SSL'
+                && ($row['network'] !== 'Test' || !str_starts_with(HTTP_SERVER,'http://127.0.0.1:')))
             || !preg_match('/^[a-f0-9]{32}$/D', $row['channel'])
             || !in_array($row['state'], ['pending','confirming','expired','review',$row['network']==='Test'?'simulated':'paid'], true)
             || (int)$row['orders_status'] !== ($row['state']==='paid' ? 2 : 1)) {
             throw new RuntimeException();
         }
         return $row;
+    }
+
+    private static function active(array $row): bool
+    {
+        return self::configured() && $row['network'] === MODULE_PAYMENT_STAPLEPORT_MODE
+            && strtolower($row['treasury']) === strtolower(MODULE_PAYMENT_STAPLEPORT_TREASURY);
     }
 
     public static function view(array $row): array
@@ -89,10 +98,14 @@ final class Store
             try {
                 $row = self::load($id);
                 if (!$row['payload']) {
+                    if (!self::active($row) || $row['state'] !== 'pending') {
+                        throw new RuntimeException();
+                    }
                     $quote = Quote::fetch($row['currency'], $row['total']);
                     $invoice = $collect->create($row['treasury'], $row['channel'], $quote['amount']);
                     $payload = json_encode(compact('quote','invoice'), JSON_THROW_ON_ERROR);
-                    zen_db_perform($table, ['payload'=>$payload,'ref'=>$invoice['id'],'checked'=>time()], 'UPDATE', "orders_id=$id AND payload IS NULL");
+                    zen_db_perform($table, ['payload'=>$payload,'ref'=>$invoice['id'],
+                        'state'=>empty($invoice['observed'])?'pending':'confirming'], 'UPDATE', "orders_id=$id AND payload IS NULL");
                     $row = self::load($id);
                 }
             } finally {
@@ -105,15 +118,19 @@ final class Store
             || $i['treasury'] !== $row['treasury'] || $i['amount'] !== $data['quote']['amount']) {
             throw new RuntimeException();
         }
-        if (in_array($row['state'], ['pending','confirming'], true) && (int)$row['checked'] <= time()-4) {
-            $state = $collect->check($i);
+        if (in_array($row['state'], ['pending','confirming'], true)) {
+            $state = $collect->check($i, static function () use ($db, $table, $id, $i) {
+                $db->Execute("UPDATE $table SET state='confirming' WHERE orders_id=$id AND state='pending' AND channel='".$i['channel']."'");
+            });
             if (!in_array($state, ['pending','confirming','expired','review',$test?'simulated':'paid'], true)) {
                 throw new RuntimeException();
             }
             $advance = !$test && $state === 'paid';
             $change = $advance ? ',o.orders_status=2,o.last_modified=NOW()' : '';
             $match = self::match($id,(int)$row['customers_id']);
-            $db->Execute("UPDATE $table s JOIN ".TABLE_ORDERS." o ON $match SET s.state='$state',s.checked=UNIX_TIMESTAMP()$change
+            $db->Execute("UPDATE $table s JOIN ".TABLE_ORDERS." o ON $match SET s.state=CASE
+                WHEN s.state='confirming' AND '$state'='pending' THEN 'confirming'
+                WHEN s.state='confirming' AND '$state'='expired' THEN 'review' ELSE '$state' END,s.checked=UNIX_TIMESTAMP()$change
                 WHERE o.orders_status=1 AND s.state IN ('pending','confirming') AND s.network='".$row['network']."' AND s.channel='".$i['channel']."'");
             if ($db->affectedRows() && ($advance || $state === 'simulated')) {
                 zen_db_perform(TABLE_ORDERS_STATUS_HISTORY, ['orders_id'=>$id, 'orders_status_id'=>$advance?2:1,
@@ -122,8 +139,11 @@ final class Store
             }
             $row = self::load($id);
         }
+        if ($row['state'] === 'pending' && !self::active($row)) {
+            $row['state'] = 'unavailable';
+        }
         return [
-            'invoice'=>['id'=>$i['id'],'amount'=>$i['amount'],'address'=>$i['wallet'],'chainId'=>$i['chain'],
+            'invoice'=>['id'=>$i['id'],'amount'=>$i['amount'],'address'=>$row['state']==='pending'?$i['wallet']:null,'chainId'=>$i['chain'],
                 'expiresAt'=>$i['expires']*1000,'symbol'=>$test?'USDSP':'USDT',
                 'token'=>$test?'0x0000000000000000000000000000000000000000':'0x55d398326f99059fF775485246999027B3197955'],
             'state'=>$row['state'] === 'simulated'?'test_paid':$row['state'], 'rate'=>$data['quote']['label'],
