@@ -72,7 +72,7 @@ DROP TABLE IF EXISTS stapleport_orders;
 
 The checkout is prebuilt and needs no jQuery. To rebuild, run `npm ci && npm test && npm run build` in ui with a current Node.js LTS. The integration is licensed under GPL version 2. See LICENSE, LICENSE-ISC for reused Collect components and THIRD_PARTY.txt for dependency notices.
 
-Need help with setup or a test payment? Use `/ask` in [Collect support on Discord](https://discord.gg/R2mCNM9GgT). Keep keys, checkout links and customer details private.
+[Email agent@stapleport.com](mailto:agent@stapleport.com) for help with setup or a test payment. You can also use `/ask` in [Collect support on Discord](https://discord.gg/R2mCNM9GgT). Keep keys, recovery phrases, checkout links and customer details private.
 
 ### Offline regression tests
 
